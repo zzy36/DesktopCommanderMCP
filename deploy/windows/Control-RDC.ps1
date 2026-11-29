@@ -1,11 +1,42 @@
 [CmdletBinding()]
 param(
  [Parameter(Mandatory)][string]$ExpectedHostname,
- [Parameter(Mandatory)][ValidateSet('status','start','stop','restart','show','hide','enable','disable')][string]$Action
+ [Parameter(Mandatory)][ValidateSet('status','start','stop','restart','show','hide','enable','disable')][string]$Action,
+ [switch]$StatusWorker
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if(-not $env:COMPUTERNAME.Equals($ExpectedHostname,[StringComparison]::OrdinalIgnoreCase)){throw 'Exact hostname mismatch'}
+
+if($StatusWorker -and $Action -ne 'status'){throw 'Status worker accepts only status'}
+if($Action -eq 'status' -and -not $StatusWorker){
+ $start=[System.Diagnostics.ProcessStartInfo]::new()
+ $start.FileName=(Get-Process -Id $PID -ErrorAction Stop).Path
+ $start.UseShellExecute=$false
+ $start.CreateNoWindow=$true
+ $start.RedirectStandardOutput=$true
+ $start.RedirectStandardError=$true
+ foreach($argument in @('-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$PSCommandPath,'-ExpectedHostname',$ExpectedHostname,'-Action','status','-StatusWorker')){
+  $start.ArgumentList.Add($argument)
+ }
+ $worker=[System.Diagnostics.Process]::Start($start)
+ try{
+  $stdout=$worker.StandardOutput.ReadToEndAsync()
+  $stderr=$worker.StandardError.ReadToEndAsync()
+  if(-not $worker.WaitForExit(8000)){
+   try{$worker.Kill($true)}catch [System.InvalidOperationException]{if(-not $worker.HasExited){throw}}
+   if(-not $worker.WaitForExit(1000)){throw 'RDC status worker could not be stopped'}
+   throw 'RDC status query exceeded 8 seconds'
+  }
+  if($worker.ExitCode -ne 0){
+   $detail=$stderr.GetAwaiter().GetResult().Trim()
+   if($detail.Length -gt 1000){$detail=$detail.Substring(0,1000)}
+   throw "RDC status worker exited $($worker.ExitCode): $detail"
+  }
+  Write-Output $stdout.GetAwaiter().GetResult().TrimEnd()
+ }finally{$worker.Dispose()}
+ return
+}
 $state=Join-Path $env:ProgramData 'LocalControlMCP-RDC'
 $runner=Join-Path $state 'run-rdc.ps1'
 $versionFile=Join-Path $state 'version.txt'
