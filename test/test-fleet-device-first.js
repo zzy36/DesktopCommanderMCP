@@ -16,7 +16,10 @@ const keys = ['YUAN','HEMA','YUANS'].map(hostname => {
     const publicKeyPem = publicKey.export({type:'spki',format:'pem'}).toString();
     return { hostname, publicKeyPem, privateKey, publicKeyFingerprint: fingerprintPublicKey(publicKeyPem) };
 });
-const gateway = new FleetGateway({devices: keys, heartbeatTimeoutMs:90000});
+const historyLimit = 6;
+const gateway = new FleetGateway({devices: keys, heartbeatTimeoutMs:90000, callRecordLimit:historyLimit});
+let releaseRead;
+const heldRead = new Promise(resolve => { releaseRead = resolve; });
 const wss = new WebSocketServer({host:'127.0.0.1',port:0}); await once(wss,'listening');
 wss.on('connection', socket => gateway.acceptSocket({
     get readyState(){return socket.readyState;}, send:data=>socket.send(data),close:(c,r)=>socket.close(c,r),
@@ -46,6 +49,7 @@ try {
             socketFactory:url=>new WebSocket(url), execute:async(name,args,ctx)=>{
                 assert.equal(ctx.scopeKind,'device');assert.equal(ctx.projectId,null);
                 calls.push({host:key.hostname,name,args});
+                if (args.hold) await heldRead;
                 if (args.slow) await new Promise(r=>setTimeout(r,2800));
                 return {content:[{type:'text',text: name==='__lcm_ping'?JSON.stringify({hostname:key.hostname}):args.large?'汉'.repeat(400000):`${key.hostname}:${name}`}]};
             }});
@@ -67,6 +71,30 @@ try {
     const record=history.find(r=>r.hostname==='HEMA');assert.equal(parse(await client.callTool({name:'get_tool_result',arguments:{call_id:record.callId}})).hostname,'HEMA');
     assert((await client.callTool({name:'get_tool_result',arguments:{hostname:'YUAN',call_id:record.callId}})).isError);
     const usage=parse(await client.callTool({name:'get_usage_stats',arguments:{}}));assert(usage.calls>=history.length);assert.equal(usage.in_flight,0);assert(usage.sentBytes>0&&usage.receivedBytes>0);
+    // Another device can fill the entire history while a call is still live.
+    const callsBefore = gateway.usageStats();
+    const held = gateway.beginDeviceCall('HEMA', 'read_file', {hold:true}, 10000);
+    let pendingRead;
+    try {
+        for (let n=0; n<historyLimit; n++) await backend.ping('', 'YUAN');
+        assert.equal(gateway.listCallRecords(100).length, historyLimit);
+        assert.ok(!gateway.listCallRecords(100).some(row => row.callId === held.callId));
+        await assert.rejects(backend.getToolResult('', 'YUAN', held.callId), {code:'CALL_NOT_FOUND'});
+        pendingRead = gateway.getCallRecord(held.callId);
+    } finally {
+        releaseRead();
+        await held.result;
+    }
+    assert.equal(pendingRead?.status, 'pending', 'history eviction lost an active call');
+    const recovered = await backend.getToolResult('', 'HEMA', held.callId);
+    assert.equal(recovered.status, 'completed');
+    assert.equal(recovered.result.content[0].text, 'HEMA:read_file');
+    assert.equal(calls.filter(call => call.args.hold).length, 1);
+    assert.equal(gateway.listCallRecords(100).length, historyLimit);
+    assert.equal(gateway.usageStats().completed - callsBefore.completed, historyLimit + 1);
+    assert.equal(gateway.usageStats().calls - callsBefore.calls, historyLimit + 1);
+    assert.equal(gateway.usageStats().in_flight, 0);
+
     const asyncBackend=new FleetGatewayPluginBackend({gateway,callTimeoutMs:5000});
     const running=parse(await asyncBackend.callDeviceTool('HEMA','read_file',{slow:true}));assert.equal(running.status,'running');
     assert.equal((await backend.getToolResult('','HEMA',running.call_id)).status,'pending');

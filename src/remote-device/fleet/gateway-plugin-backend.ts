@@ -31,7 +31,12 @@ export class FleetGatewayPluginBackend implements FleetPluginBackend {
     }
     async listRemoteToolCalls(_legacy: string, hostname: string | undefined, limit: number) {
         const exact = hostname ? canonicalHostname(hostname) : undefined;
-        return this.gateway.listCallRecords(1024).filter(r => !exact || r.hostname === exact).slice(0, Math.max(1, Math.min(limit, 100))).map(({ result, ...record }) => ({ ...record, hasResult: result !== undefined }));
+        const bounded = Math.max(1, Math.min(limit, 100));
+        // Unfiltered queries need only the requested tail. For a specific host
+        // filter first so newer calls to other devices cannot hide its records.
+        const recent = this.gateway.listCallRecords(exact ? 1024 : bounded);
+        const selected = exact ? recent.filter(record => record.hostname === exact) : recent;
+        return selected.slice(0, bounded).map(({ result, ...record }) => ({ ...record, hasResult: result !== undefined }));
     }
     async usageStats() { return this.gateway.usageStats(); }
 }

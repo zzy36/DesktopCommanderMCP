@@ -78,6 +78,8 @@ type GatewaySession = {
 };
 
 type PendingCall = {
+    // The bounded history may roll over before a slow device responds.
+    record: FleetGatewayCallRecord;
     callId: string;
     sessionId: string;
     generation: number;
@@ -233,6 +235,7 @@ export class FleetGateway {
             callId, scopeKind: 'device', projectId: null, hostname, toolName, sessionId: session.sessionId, generation,
             status: 'pending', createdAtMs, completedAtMs: null, code: null, error: null,
         };
+        this.counters.calls++;
         this.setCallRecord(record);
         const response = new Promise<unknown>((resolve, reject) => {
             const timer = setTimeout(() => {
@@ -241,12 +244,12 @@ export class FleetGateway {
                 this.pendingCalls.delete(callId);
                 this.send(session, { type: 'cancel', callId, generation });
                 const error = new FleetGatewayError('CALL_TIMEOUT', `fleet call ${callId} timed out`, { callId, hostname, toolName, scopeKind: 'device' });
-                this.finishCallRecord(callId, 'timeout', error.code, error.message);
+                this.finishCallRecord(pending.record, 'timeout', error.code, error.message);
                 void this.auditCall(record, 'timeout', error.code, Date.now() - createdAtMs);
                 reject(error);
             }, Math.max(1, timeoutMs));
             this.pendingCalls.set(callId, {
-                callId, sessionId: session.sessionId, generation, scopeKind: 'device', projectId: null, hostname, toolName, timer, resolve, reject, createdAtMs, trace,
+                record, callId, sessionId: session.sessionId, generation, scopeKind: 'device', projectId: null, hostname, toolName, timer, resolve, reject, createdAtMs, trace,
             });
         });
         const sent = this.send(session, {
@@ -285,7 +288,7 @@ export class FleetGateway {
         const session = this.sessionsById.get(pending.sessionId);
         if (session) this.send(session, { type: 'cancel', callId, generation: pending.generation });
         const error = new FleetGatewayError('CALL_CANCELED', `fleet call ${callId} canceled`, { callId });
-        this.finishCallRecord(callId, 'canceled', error.code, error.message);
+        this.finishCallRecord(pending.record, 'canceled', error.code, error.message);
         void this.audit.record({
             event: 'call_canceled',
             callId,
@@ -302,7 +305,7 @@ export class FleetGateway {
     }
 
     getCallRecord(callId: string): FleetGatewayCallRecord | null {
-        const record = this.callRecords.get(callId);
+        const record = this.callRecords.get(callId) ?? this.pendingCalls.get(callId)?.record;
         return record ? { ...record } : null;
     }
 
@@ -378,7 +381,7 @@ export class FleetGateway {
             clearTimeout(pending.timer);
             this.pendingCalls.delete(pending.callId);
             const error = new FleetGatewayError('GATEWAY_STOPPED', 'gateway stopped while call was pending');
-            this.finishCallRecord(pending.callId, 'failed', error.code, error.message);
+            this.finishCallRecord(pending.record, 'failed', error.code, error.message);
             pending.reject(error);
         }
         for (const session of [...this.sessionsById.values()]) {
@@ -532,7 +535,7 @@ export class FleetGateway {
         pending.trace?.stage('receipt', { outcome: ok ? 'ok' : 'error' });
         const durationMs = Date.now() - pending.createdAtMs;
         if (ok) {
-            this.finishCallRecord(callId, 'completed', null, null, message.result);
+            this.finishCallRecord(pending.record, 'completed', null, null, message.result);
             void this.audit.record({
                 event: 'call_completed',
                 callId,
@@ -551,7 +554,7 @@ export class FleetGateway {
         const code = typeof message.code === 'string' ? message.code : 'REMOTE_CALL_FAILED';
         const errorMessage = typeof message.error === 'string' ? message.error : `remote call failed: ${code}`;
         const error = new FleetGatewayError(code, errorMessage, { callId });
-        this.finishCallRecord(callId, 'failed', code, errorMessage);
+        this.finishCallRecord(pending.record, 'failed', code, errorMessage);
         void this.audit.record({
             event: 'call_failed',
             callId,
@@ -601,13 +604,12 @@ export class FleetGateway {
             clearTimeout(pending.timer);
             this.pendingCalls.delete(pending.callId);
             const error = new FleetGatewayError(code, message, { callId: pending.callId });
-            this.finishCallRecord(pending.callId, 'failed', code, message);
+            this.finishCallRecord(pending.record, 'failed', code, message);
             pending.reject(error);
         }
     }
 
     private setCallRecord(record: FleetGatewayCallRecord): void {
-        this.counters.calls++;
         this.callRecords.set(record.callId, record);
         while (this.callRecords.size > this.callRecordLimit) {
             const oldest = this.callRecords.keys().next().value as string | undefined;
@@ -617,19 +619,18 @@ export class FleetGateway {
     }
 
     private finishCallRecord(
-        callId: string,
+        current: FleetGatewayCallRecord,
         status: FleetGatewayCallStatus,
         code: string | null,
         error: string | null,
         result?: unknown,
     ): void {
-        const current = this.callRecords.get(callId);
-        if (!current) return;
         if (current.status === 'pending' && status !== 'pending') {
             this.counters[status]++;
             this.counters.latencyTotalMs += Date.now() - current.createdAtMs;
         }
-        this.callRecords.set(callId, {
+        // Reinsert a displaced call at completion, using the same history bound.
+        this.setCallRecord({
             ...current,
             status,
             completedAtMs: Date.now(),

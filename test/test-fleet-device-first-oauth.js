@@ -13,6 +13,22 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { createFleetOAuthPluginHttpServer } from '../dist/remote-device/fleet/oauth-plugin-server.js';
 import { SingleUserOAuthProvider } from '../dist/remote-device/fleet/single-user-oauth.js';
 import { FLEET_SERVER_INFO, listFleetTools } from '../dist/remote-device/fleet/plugin-server.js';
+import { listPublicFleetTools } from '../dist/remote-device/fleet/plugin-server-modern.js';
+
+// Reuse only immutable public definitions. The SDK must get its own envelope.
+const firstList = listPublicFleetTools();
+const secondList = listPublicFleetTools();
+assert.notEqual(firstList, secondList);
+assert.equal(firstList.tools, secondList.tools);
+assert.deepEqual(firstList.tools, listFleetTools().tools.map(({ icons, ...tool }) => tool));
+const readDefinition = firstList.tools.find(tool => tool.name === 'read_file');
+assert.throws(() => { readDefinition.inputSchema.properties.hostname.description = 'changed'; }, TypeError);
+assert.throws(() => { readDefinition.annotations.readOnlyHint = false; }, TypeError);
+assert.throws(() => { readDefinition.inputSchema.required.push('project_id'); }, TypeError);
+assert.throws(() => { firstList.tools.pop(); }, TypeError);
+firstList.tools = [];
+assert.equal(listPublicFleetTools().tools.length, 31);
+assert.ok(listFleetTools().tools.every(tool => tool.icons?.length));
 
 async function freePort() {
   const server = createNetServer();
@@ -236,6 +252,7 @@ try {
 
   modernClient = new ModernClient({ name: 'lcm-modern-read-test', version: '1' }, { versionNegotiation: { mode: { pin: '2026-07-28' } } });
   await modernClient.connect(new ModernTransport(resourceUrl, { requestInit: { headers: { authorization: `Bearer ${readOnly.access_token}` } } }));
+  assert.deepEqual((await modernClient.listTools()).tools, expectedTools);
   const callsBeforeDenial = calls.length;
   const modernDenied = await modernClient.callTool({ name: 'write_file', arguments: { hostname: 'YUAN', path: 'C:\\probe.txt', content: 'deny' } });
   assert.equal(modernDenied.isError, true);
