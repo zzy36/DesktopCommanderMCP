@@ -65,6 +65,31 @@ function throwIfAborted(signal?: AbortSignal): void {
  * Text file handler implementation
  * Binary detection is done at the factory level - this handler assumes file is text
  */
+
+async function closeReadlineInput(
+    input: ReturnType<typeof createReadStream>,
+    rl: ReturnType<typeof createInterface>,
+    closed: Promise<void>
+): Promise<void> {
+    let cleanupError: unknown;
+    try { rl.close(); } catch (error) { cleanupError = error; }
+    try { input.destroy(); } catch (error) { cleanupError ??= error; }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        await Promise.race([
+            closed,
+            new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => reject(new Error('Text read input did not close within 5 seconds')), 5000);
+            })
+        ]);
+    } catch (error) {
+        cleanupError ??= error;
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
+    if (cleanupError !== undefined) throw cleanupError;
+}
+
 export class TextFileHandler implements FileHandler {
     canHandle(_path: string): boolean {
         // Text handler accepts all files that pass the factory's binary check
@@ -355,22 +380,33 @@ export class TextFileHandler implements FileHandler {
         encoding?: BufferEncoding,
         start?: number
     ): Promise<FileResult> {
-        const rl = createInterface({
-            input: createReadStream(filePath, { signal, encoding, start }),
-            crlfDelay: Infinity
-        });
+        const input = createReadStream(filePath, { signal, encoding, start });
+        // Register before readline can consume/error, including asynchronous open failure.
+        const closed = new Promise<void>((resolve) => input.once('close', () => resolve()));
+        const rl = createInterface({ input, crlfDelay: Infinity });
 
         const buffer: string[] = new Array(requestedLines);
         let bufferIndex = 0;
         let totalLines = 0;
 
-        for await (const line of rl) {
-            buffer[bufferIndex] = line;
-            bufferIndex = (bufferIndex + 1) % requestedLines;
-            totalLines++;
+        let readFailed = false;
+        try {
+            for await (const line of rl) {
+                buffer[bufferIndex] = line;
+                bufferIndex = (bufferIndex + 1) % requestedLines;
+                totalLines++;
+            }
+        } catch (error) {
+            readFailed = true;
+            throw error;
+        } finally {
+            try {
+                await closeReadlineInput(input, rl, closed);
+            } catch (error) {
+                // Cleanup must not replace the original input/abort error.
+                if (!readFailed) throw error;
+            }
         }
-
-        rl.close();
 
         let result: string[];
         if (totalLines >= requestedLines) {
@@ -405,23 +441,34 @@ export class TextFileHandler implements FileHandler {
         start?: number,
         startLine: number = 0
     ): Promise<FileResult> {
-        const rl = createInterface({
-            input: createReadStream(filePath, { signal, encoding, start }),
-            crlfDelay: Infinity
-        });
+        const input = createReadStream(filePath, { signal, encoding, start });
+        // Register before readline can consume/error, including asynchronous open failure.
+        const closed = new Promise<void>((resolve) => input.once('close', () => resolve()));
+        const rl = createInterface({ input, crlfDelay: Infinity });
 
         const result: string[] = [];
         let lineNumber = startLine;
 
-        for await (const line of rl) {
-            if (lineNumber >= offset && result.length < length) {
-                result.push(line);
+        let readFailed = false;
+        try {
+            for await (const line of rl) {
+                if (lineNumber >= offset && result.length < length) {
+                    result.push(line);
+                }
+                if (result.length >= length) break;
+                lineNumber++;
             }
-            if (result.length >= length) break;
-            lineNumber++;
+        } catch (error) {
+            readFailed = true;
+            throw error;
+        } finally {
+            try {
+                await closeReadlineInput(input, rl, closed);
+            } catch (error) {
+                // Cleanup must not replace the original input/abort error.
+                if (!readFailed) throw error;
+            }
         }
-
-        rl.close();
 
         if (includeStatusMessage) {
             const statusMessage = this.generateEnhancedStatusMessage(result.length, offset, fileTotalLines, false);
