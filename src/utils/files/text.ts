@@ -33,10 +33,11 @@ const FILE_SIZE_LIMITS = {
 } as const;
 
 const READ_PERFORMANCE_THRESHOLDS = {
-    SMALL_READ_THRESHOLD: 100,    // For very small reads
     DEEP_OFFSET_THRESHOLD: 1000,  // Past this line, find where it starts first
-    CHUNK_SIZE: 8192,             // 8KB chunks for reverse reading
-    SCAN_CHUNK_SIZE: 64 * 1024,   // 64KB chunks for counting line breaks forward
+    SHORT_TAIL_LINES: 100,
+    SHORT_TAIL_CHUNK_SIZE: 8192,
+    TAIL_SCAN_LIMIT: 1024 * 1024, // Bound extra work before streaming a very long tail
+    SCAN_CHUNK_SIZE: 64 * 1024,   // Line-boundary scans in either direction
 } as const;
 
 const LINE_FEED = 0x0a;
@@ -259,93 +260,83 @@ export class TextFileHandler implements FileHandler {
         const stats = await fs.stat(filePath);
         const fileSize = stats.size;
         const encoding = await this.detectTextEncoding(filePath);
-        const totalLines = await this.getFileLineCount(filePath, signal, encoding);
+        const totalLines = fileSize < FILE_SIZE_LIMITS.LINE_COUNT_LIMIT
+            ? await this.getFileLineCount(filePath, signal, encoding)
+            : undefined;
 
-        // UTF-16LE needs character-aware streaming. Skip the two-byte BOM and keep
-        // the same line pagination/status semantics as ordinary text reads.
-        if (encoding === 'utf16le') {
-            if (offset < 0) {
-                return await this.readFromEndWithReadline(
-                    filePath, Math.abs(offset), mimeType, includeStatusMessage,
-                    totalLines, signal, 'utf16le', 2
-                );
-            }
-            return await this.readFromStartWithReadline(
-                filePath, offset, length, mimeType, includeStatusMessage,
-                totalLines, signal, 'utf16le', 2
+        // Preserve the existing stream decoder and skip a UTF-16LE BOM.
+        const streamEncoding = encoding === 'utf16le' ? encoding : undefined;
+        const textStart = encoding === 'utf16le' ? 2 : undefined;
+        if (offset < 0) {
+            const requestedLines = Math.abs(offset);
+            const start = fileSize >= FILE_SIZE_LIMITS.LARGE_FILE_THRESHOLD
+                ? await this.findLastLinesStart(filePath, fileSize, requestedLines, encoding, signal)
+                : textStart;
+            return this.readFromEndWithReadline(
+                filePath, requestedLines, mimeType, includeStatusMessage,
+                totalLines, signal, streamEncoding, start
             );
         }
 
-        // For negative offsets (tail behavior), use reverse reading
-        if (offset < 0) {
-            const requestedLines = Math.abs(offset);
-
-            if (fileSize > FILE_SIZE_LIMITS.LARGE_FILE_THRESHOLD &&
-                requestedLines <= READ_PERFORMANCE_THRESHOLDS.SMALL_READ_THRESHOLD) {
-                return await this.readLastNLinesReverse(filePath, requestedLines, mimeType, includeStatusMessage, totalLines, signal);
-            } else {
-                return await this.readFromEndWithReadline(filePath, requestedLines, mimeType, includeStatusMessage, totalLines, signal);
-            }
+        if (encoding === 'utf8' && fileSize >= FILE_SIZE_LIMITS.LARGE_FILE_THRESHOLD &&
+            offset > READ_PERFORMANCE_THRESHOLDS.DEEP_OFFSET_THRESHOLD) {
+            return this.readFromDeepOffset(filePath, offset, length, mimeType, includeStatusMessage, totalLines, signal);
         }
-        // For positive offsets
-        else {
-            if (fileSize < FILE_SIZE_LIMITS.LARGE_FILE_THRESHOLD || offset === 0) {
-                return await this.readFromStartWithReadline(filePath, offset, length, mimeType, includeStatusMessage, totalLines, signal);
-            } else {
-                if (offset > READ_PERFORMANCE_THRESHOLDS.DEEP_OFFSET_THRESHOLD) {
-                    return await this.readFromDeepOffset(filePath, offset, length, mimeType, includeStatusMessage, totalLines, signal);
-                } else {
-                    return await this.readFromStartWithReadline(filePath, offset, length, mimeType, includeStatusMessage, totalLines, signal);
-                }
-            }
-        }
+        return this.readFromStartWithReadline(
+            filePath, offset, length, mimeType, includeStatusMessage,
+            totalLines, signal, streamEncoding, textStart
+        );
     }
 
     /**
-     * Read last N lines efficiently: find where they start by reading the file
-     * backwards, then read them from there as readline does for smaller files
+     * Locate a tail without decoding partial characters. UTF-8 line breaks are
+     * single bytes. A BOM-marked UTF-16LE file must be scanned in whole code
+     * units, so a 0x0a or 0x0d byte inside a different character never matches.
+     * If the scan runs short or the file shrinks, stream from the start.
      */
-    private async readLastNLinesReverse(
-        filePath: string,
-        n: number,
-        mimeType: string,
-        includeStatusMessage: boolean = true,
-        fileTotalLines?: number,
-        signal?: AbortSignal
-    ): Promise<FileResult> {
-        const start = await this.findLastLinesStart(filePath, n, signal);
-        return this.readFromEndWithReadline(filePath, n, mimeType, includeStatusMessage, fileTotalLines, signal, undefined, start);
-    }
-
-    /**
-     * Byte position where the last `n` lines start, found by reading 8 KB chunks
-     * backwards and finding line breaks by lineBreakBetween. A line break at the
-     * very end ends the last line instead of starting another.
-     */
-    private async findLastLinesStart(filePath: string, n: number, signal?: AbortSignal): Promise<number> {
+    private async findLastLinesStart(
+        filePath: string, size: number, n: number, encoding: 'utf8' | 'utf16le', signal?: AbortSignal
+    ): Promise<number> {
+        throwIfAborted(signal);
+        const unit = encoding === 'utf16le' ? 2 : 1;
+        const textStart = encoding === 'utf16le' ? 2 : 0;
         const fd = await fs.open(filePath, 'r');
         try {
-            const { size } = await fd.stat();
-            const buffer = Buffer.alloc(READ_PERFORMANCE_THRESHOLDS.CHUNK_SIZE);
+            if (size % unit !== 0) return textStart;
+            // Keep short tails cheap on slow disks. Larger requests use fewer reads.
+            const shortTail = n <= READ_PERFORMANCE_THRESHOLDS.SHORT_TAIL_LINES;
+            const buffer = Buffer.allocUnsafe(shortTail
+                ? READ_PERFORMANCE_THRESHOLDS.SHORT_TAIL_CHUNK_SIZE
+                : READ_PERFORMANCE_THRESHOLDS.SCAN_CHUNK_SIZE);
+            const floor = Math.max(textStart, size - READ_PERFORMANCE_THRESHOLDS.TAIL_SCAN_LIMIT);
             let position = size;
             let breaks = 0;
-            let after = -1; // the byte after buffer[i]; -1 at the end of the file
-
-            while (position > 0) {
+            let after = -1; // Preserve CRLF across chunks and ignore the final terminator.
+            let target = n;
+            while (position > floor) {
                 throwIfAborted(signal);
-                const readSize = Math.min(buffer.length, position);
+                const readSize = Math.min(buffer.length, position - floor);
                 position -= readSize;
-                await fd.read(buffer, 0, readSize, position);
-
-                for (let i = readSize - 1; i >= 0; i--) {
-                    const byte = buffer[i];
-                    if (after !== -1 && lineBreakBetween(byte, after) && ++breaks === n) {
-                        return position + i + 1;
+                const { bytesRead } = await fd.read(buffer, 0, readSize, position);
+                throwIfAborted(signal);
+                if (bytesRead !== readSize) return textStart;
+                // readline may omit a final, incomplete UTF-8 sequence. For tails
+                // previously read as a full stream, retain one look-behind line
+                // when the final byte is non-ASCII. The ring keeps only n lines.
+                if (after === -1 && unit === 1 && buffer[bytesRead - 1] >= 0x80 &&
+                    (!shortTail || size === FILE_SIZE_LIMITS.LARGE_FILE_THRESHOLD)) {
+                    target++;
+                }
+                for (let i = readSize - unit; i >= 0; i -= unit) {
+                    const current = unit === 1 ? buffer[i] : buffer.readUInt16LE(i);
+                    if (after !== -1 && lineBreakBetween(current, after) && ++breaks === target) {
+                        // The existing ring buffer also handles newly appended lines.
+                        return (await fd.stat()).size >= size ? position + i + unit : textStart;
                     }
-                    after = byte;
+                    after = current;
                 }
             }
-            return 0;
+            return textStart;
         } finally {
             await fd.close();
         }
