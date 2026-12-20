@@ -33,7 +33,7 @@ try {
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   assert.equal(client.getServerVersion().name, 'local-control-mcp-remote');
-  assert.equal(client.getServerVersion().version, '0.3.6');
+  assert.equal(client.getServerVersion().version, '0.3.7');
   assert.equal(client.getServerVersion().title, 'Local Control MCP');
   assert.deepEqual(client.getServerVersion().icons, LCM_ICONS);
   const embeddedIcon = Buffer.from(LCM_ICONS[0].src.split(',')[1], 'base64').toString('utf8').replace(/\r\n/g, '\n');

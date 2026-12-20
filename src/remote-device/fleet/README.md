@@ -1,10 +1,14 @@
 # Local Control MCP device transport
 
-Production product: 0.3.6. Owner-scoped, device-first, private-only. One ChatGPT App; Windows Agent/runtime/user executor are internal.
+Gateway source version: 0.3.7. Owner-scoped, device-first, private-only. One ChatGPT App; Windows Agent/runtime/user executor are internal.
 
 Public catalog: 31 tools. Discovery/status: list_devices, fleet_status, ping, who_am_i. Files: read_file, read_multiple_files, write_file, write_pdf, create_directory, list_directory, move_file, get_file_info, edit_block. Search: start_search, get_more_search_results, stop_search, list_searches. Processes: start_process, read_process_output, interact_with_process, list_sessions, force_terminate, kill_process, list_processes. Config: get_config, set_config_value. Lifecycle: shutdown (Agent only, never OS). Results/history: get_tool_result, list_remote_tool_calls, get_recent_tool_calls. Statistics: get_usage_stats.
 
 list_devices has no arguments. Device operations require the exact enrolled hostname; execution_context defaults to interactive. get_tool_result requires call_id and can additionally assert hostname. Slow calls return running/call_id after 2.5 seconds; poll instead of repeating writes.
+
+Multiple remote OAuth clients can use one Owner's devices. Start from the client's Streamable HTTP connector. Use the LAN admin profiles, verify the callback origin and code, and add a connection. Each approval has a separate grant even when the registration is shared. Replace only the primary grant by explicit choice. Revoke individual grants in the LAN console. Approval is for the Owner's devices, not a separate OS account or sandbox. Device sessions and local history remain shared.
+
+Single-grant installations stay on OAuth state v2. Extra grants require v3 and a compatible gateway. Do not restore a stale token snapshot. To downgrade, first obtain approval to revoke extra grants, verify v2, then revert the gateway binaries. Status and history of remote calls use the verified grant, independent of client-supplied metadata.
 
 History responses contain call metadata and hasResult, without stored result bodies. Use get_tool_result(call_id) to fetch a selected result. Listing never alters stored records or replays a call. Existing consumers that read result from history must use the selected-result tool.
 

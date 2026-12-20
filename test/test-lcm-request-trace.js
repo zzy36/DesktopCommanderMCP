@@ -130,7 +130,7 @@ try {
   const provider = new SingleUserOAuthProvider({ statePath: join(temp, 'oauth.json'), issuerUrl, resourceUrl });
   provider.verifyAccessToken = async supplied => {
     if (supplied !== token) throw new InvalidTokenError('fixture token rejected');
-    return { token, clientId: 'lab-client', scopes: ['fleet:read'], resource: resourceUrl,
+    return { token, clientId: 'lab-client', extra: { bindingId: 'lab-grant' }, scopes: ['fleet:read'], resource: resourceUrl,
       expiresAt: Math.floor(Date.now() / 1000) + 60 };
   };
   const gatewayPort = await listen(createFleetOAuthPluginHttpServer({

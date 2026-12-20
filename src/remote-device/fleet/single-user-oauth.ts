@@ -26,7 +26,11 @@ const AUTHORIZATION_CODE_TTL_MS = 5 * 60 * 1000;
 
 export const FLEET_OAUTH_SCOPES = ['fleet:read', 'fleet:write', 'offline_access'] as const;
 
+export type ApprovalMode = 'add' | 'replace';
+const MAX_BINDINGS = 50;
+
 export interface GPTBinding {
+    redirectOrigin?: string;
     id: string; clientId: string; createdAt: string; scopes: string[]; resource: string;
 }
 
@@ -40,13 +44,43 @@ interface PersistedTokenRecord {
 }
 
 interface PersistedOAuthState {
-    schemaVersion: 2;
+    schemaVersion: 2 | 3;
     owner: { id: string; createdAt: string };
+    // Keep the primary slot for existing ChatGPT and recovery consumers.
     activeBinding: GPTBinding | null;
+    additionalBindings?: GPTBinding[];
     updatedAt: string;
     clients: Record<string, OAuthClientInformationFull>;
     accessTokens: Record<string, PersistedTokenRecord>;
     refreshTokens: Record<string, PersistedTokenRecord>;
+}
+
+function bindings(state: PersistedOAuthState): GPTBinding[] {
+    return [...(state.activeBinding ? [state.activeBinding] : []), ...(state.additionalBindings ?? [])];
+}
+
+function belongsToGrant(state: PersistedOAuthState, record: PersistedTokenRecord): boolean {
+    const grant = bindings(state).find(b => b.id === record.bindingId);
+    return !!grant && grant.clientId === record.clientId && grant.resource === record.resource
+        && record.scopes.every(scope => grant.scopes.includes(scope));
+}
+
+function dropGrant(state: PersistedOAuthState, id: string): void {
+    for (const tokens of [state.accessTokens, state.refreshTokens]) {
+        for (const [hash, token] of Object.entries(tokens)) {
+            if (token.bindingId === id) delete tokens[hash];
+        }
+    }
+    if (state.activeBinding?.id === id) state.activeBinding = null;
+    if (state.additionalBindings) {
+        state.additionalBindings = state.additionalBindings.filter(b => b.id !== id);
+        // A v2-only gateway must reject multi-connection state. Return to v2
+        // only after all extra grants have been explicitly removed.
+        if (!state.additionalBindings.length) {
+            delete state.additionalBindings;
+            state.schemaVersion = 2;
+        }
+    }
 }
 
 interface PendingAuthorization {
@@ -95,7 +129,7 @@ class PersistentOAuthRepository {
     }
 
     async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
-        return this.read((state) => state.clients[clientId]);
+        return this.read((state) => Object.prototype.hasOwnProperty.call(state.clients, clientId) ? structuredClone(state.clients[clientId]) : undefined);
     }
 
     async registerClient(client: OAuthClientInformationFull): Promise<OAuthClientInformationFull> {
@@ -109,7 +143,8 @@ class PersistentOAuthRepository {
             if (method !== 'none' && method !== 'client_secret_post') {
                 throw new InvalidClientMetadataError(`unsupported token_endpoint_auth_method: ${method}`);
             }
-            if (Object.keys(state.clients).length >= 50 && !state.clients[client.client_id]) {
+            if (client.client_id in state.clients) throw new InvalidClientMetadataError('client_id already registered');
+            if (Object.keys(state.clients).length >= MAX_BINDINGS) {
                 throw new InvalidClientMetadataError('client registration limit reached');
             }
             state.clients[client.client_id] = { ...client };
@@ -117,33 +152,58 @@ class PersistentOAuthRepository {
         });
     }
 
-    async getAccessToken(tokenHash: string): Promise<PersistedTokenRecord | undefined> {
-        return this.read((state) => { const token = state.accessTokens[tokenHash]; return token?.bindingId === state.activeBinding?.id ? token : undefined; });
+    private token(kind: 'accessTokens' | 'refreshTokens', hash: string) {
+        return this.read(state => {
+            const record = state[kind][hash];
+            return record && belongsToGrant(state, record) ? record : undefined;
+        });
     }
 
-    async getRefreshToken(tokenHash: string): Promise<PersistedTokenRecord | undefined> {
-        return this.read((state) => { const token = state.refreshTokens[tokenHash]; return token?.bindingId === state.activeBinding?.id ? token : undefined; });
-    }
+    getAccessToken(tokenHash: string) { return this.token('accessTokens', tokenHash); }
+    getRefreshToken(tokenHash: string) { return this.token('refreshTokens', tokenHash); }
 
     async status() {
-        return this.read((state) => structuredClone({ owner: state.owner, activeBinding: state.activeBinding }));
+        return this.read(state => {
+            const now = Math.floor(Date.now() / 1000);
+            const live = new Set([...Object.values(state.accessTokens), ...Object.values(state.refreshTokens)]
+                .filter(token => token.expiresAt > now).map(token => token.bindingId));
+            return structuredClone({
+                owner: state.owner,
+                activeBinding: state.activeBinding,
+                connections: bindings(state).map(b => ({
+                    id: b.id, primary: state.activeBinding?.id === b.id,
+                    clientName: state.clients[b.clientId]?.client_name || 'MCP client',
+                    createdAt: b.createdAt, scopes: b.scopes, redirectOrigin: b.redirectOrigin,
+                    hasValidGrant: live.has(b.id),
+                })),
+            });
+        });
     }
 
-    async activateBinding(clientId: string, scopes: string[], resource: string, expectedBindingId: string | null): Promise<GPTBinding> {
-        return this.mutate((state) => {
-            if ((state.activeBinding?.id ?? null) !== expectedBindingId) throw new InvalidGrantError('binding changed; review and explicitly approve replacement');
-            // Revoke every previous credential in the same durable transaction as activation.
-            state.accessTokens = {}; state.refreshTokens = {};
-            const binding = { id: randomUUID(), clientId, scopes: [...scopes], resource, createdAt: new Date().toISOString() };
-            state.activeBinding = binding;
+    async activateBinding(clientId: string, scopes: string[], resource: string, redirectOrigin: string,
+                          expectedBindingId: string | null, mode: ApprovalMode): Promise<GPTBinding> {
+        return this.mutate(state => {
+            if ((state.activeBinding?.id ?? null) !== expectedBindingId) {
+                throw new InvalidGrantError('binding changed; review and explicitly approve replacement');
+            }
+            if (mode !== 'add' && mode !== 'replace') throw new InvalidGrantError('invalid approval mode');
+            if (mode === 'replace' && expectedBindingId) dropGrant(state, expectedBindingId);
+            if (bindings(state).length >= MAX_BINDINGS) throw new InvalidGrantError('connection limit reached');
+            const binding = { id: randomUUID(), clientId, scopes: [...scopes], resource, redirectOrigin, createdAt: new Date().toISOString() };
+            if (state.activeBinding) {
+                state.schemaVersion = 3;
+                (state.additionalBindings ??= []).push(binding);
+            } else {
+                state.activeBinding = binding;
+            }
             return structuredClone(binding);
         });
     }
 
     async revokeBinding(expectedBindingId: string): Promise<void> {
-        await this.mutate((state) => {
-            if (!state.activeBinding || state.activeBinding.id !== expectedBindingId) throw new InvalidGrantError('binding changed; review before revoking');
-            state.accessTokens = {}; state.refreshTokens = {}; state.activeBinding = null;
+        await this.mutate(state => {
+            if (!bindings(state).some(b => b.id === expectedBindingId)) throw new InvalidGrantError('binding changed; review before revoking');
+            dropGrant(state, expectedBindingId);
         });
     }
 
@@ -172,7 +232,7 @@ class PersistentOAuthRepository {
         };
         await this.mutate((state) => {
             pruneExpiredTokens(state, now);
-            if (state.activeBinding?.id !== input.bindingId || state.activeBinding.clientId !== input.clientId) throw new InvalidGrantError('binding revoked or replaced');
+            if (!belongsToGrant(state, access)) throw new InvalidGrantError('binding revoked or replaced');
             if (input.replaceRefreshTokenHash) {
                 const previous = state.refreshTokens[input.replaceRefreshTokenHash];
                 if (!previous || previous.bindingId !== input.bindingId) throw new InvalidGrantError('refresh token already used or revoked');
@@ -184,11 +244,11 @@ class PersistentOAuthRepository {
         return { accessToken, refreshToken, access, refresh };
     }
 
-    async revokeToken(token: string): Promise<void> {
+    async revokeToken(token: string, clientId: string): Promise<void> {
         const hash = hashToken(token);
         await this.mutate((state) => {
-            delete state.accessTokens[hash];
-            delete state.refreshTokens[hash];
+            if (state.accessTokens[hash]?.clientId === clientId) delete state.accessTokens[hash];
+            if (state.refreshTokens[hash]?.clientId === clientId) delete state.refreshTokens[hash];
         });
     }
 
@@ -214,7 +274,10 @@ class PersistentOAuthRepository {
         if (this.state) return this.state;
         try {
             const raw = JSON.parse(await readFile(this.path, 'utf8'));
-            if (![1, 2].includes(raw.schemaVersion) || !raw.clients || !raw.accessTokens || !raw.refreshTokens) throw new Error('invalid OAuth state file');
+            if (![1, 2, 3].includes(raw.schemaVersion) || !raw.clients || !raw.accessTokens || !raw.refreshTokens) throw new Error('invalid OAuth state file');
+            if (raw.schemaVersion === 3
+                ? !Array.isArray(raw.additionalBindings) || !raw.additionalBindings.length
+                : 'additionalBindings' in raw) throw new Error('invalid OAuth connection schema');
             pruneExpiredTokens(raw, Math.floor(Date.now() / 1000));
             if (raw.schemaVersion === 1) {
                 const records = [...Object.values(raw.accessTokens), ...Object.values(raw.refreshTokens)] as PersistedTokenRecord[];
@@ -227,6 +290,13 @@ class PersistentOAuthRepository {
                 await this.persist(raw);
             }
             if (!raw.owner?.id || !('activeBinding' in raw)) throw new Error('invalid owner/binding state');
+            const connections = bindings(raw);
+            if (connections.length > MAX_BINDINGS || new Set(connections.map(b => b.id)).size !== connections.length
+                || connections.some(b => typeof b.id !== 'string' || !b.id || typeof b.clientId !== 'string' || !b.clientId
+                    || typeof b.resource !== 'string' || !b.resource || !Array.isArray(b.scopes)
+                    || !b.scopes.every(scope => typeof scope === 'string'))) {
+                throw new Error('invalid OAuth connections');
+            }
             this.state = raw;
         } catch (error) {
             if (!(error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'ENOENT')) {
@@ -318,6 +388,11 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         }
         const scopes = params.scopes ?? [];
         this.validateScopes(scopes);
+        // A zero-permission connection looks successful but cannot use any tool.
+        // Never assign write access (or any other scope) implicitly.
+        if (!scopes.includes('fleet:read') && !scopes.includes('fleet:write')) {
+            throw new InvalidRequestError('request fleet:read or fleet:write for the MCP resource');
+        }
         const requestId = randomToken(24);
         this.pending.set(requestId, {
             requestId,
@@ -339,7 +414,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         return {
             requestId,
             clientId: pending.client.client_id,
-            clientName: pending.client.client_name ?? 'ChatGPT MCP client',
+            clientName: pending.client.client_name || 'MCP client',
             redirectUri: pending.params.redirectUri,
             scopes: [...pending.scopes],
             resource: pending.params.resource?.href ?? '',
@@ -353,14 +428,18 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         return { available: response.ok && metadata.resource === this.resourceUrl.href, checkedAt: new Date().toISOString() };
     }
 
-    async bindingStatus() { return this.repo.status(); }
+    async bindingStatus() {
+        return { ...await this.repo.status(), resourceUrl: this.resourceUrl.href };
+    }
 
     async revokeBinding(expectedBindingId: string): Promise<void> {
         await this.repo.revokeBinding(expectedBindingId);
-        this.codes.clear();
+        for (const [key, grant] of this.codes) {
+            if (grant.bindingId === expectedBindingId) this.codes.delete(key);
+        }
     }
 
-    async completeLocalApproval(requestId: string, userCode: string, expectedBindingId: string | null = null): Promise<URL> {
+    async completeLocalApproval(requestId: string, userCode: string, expectedBindingId: string | null = null, mode: ApprovalMode = 'replace'): Promise<URL> {
         this.cleanupEphemeralState();
         const pending = this.pending.get(requestId);
         if (!pending) throw new InvalidGrantError('authorization request expired or invalid');
@@ -369,7 +448,8 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         }
         // Consume before awaiting storage so parallel approvals cannot mint duplicate codes.
         this.pending.delete(requestId);
-        const binding = await this.repo.activateBinding(pending.client.client_id, pending.scopes, this.resourceUrl.href, expectedBindingId);
+        const binding = await this.repo.activateBinding(pending.client.client_id, pending.scopes, this.resourceUrl.href,
+            new URL(pending.params.redirectUri).origin, expectedBindingId, mode);
         const code = randomToken(32);
         this.codes.set(code, {
             bindingId: binding.id,
@@ -447,12 +527,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
             scopes: [...stored.scopes],
             expiresAt: stored.expiresAt,
             resource: new URL(stored.resource),
-            extra: { subject: stored.subject },
+            extra: { subject: stored.subject, bindingId: stored.bindingId },
         };
     }
 
-    async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
-        await this.repo.revokeToken(request.token);
+    async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
+        await this.repo.revokeToken(request.token, client.client_id);
     }
 
     private requireCode(client: OAuthClientInformationFull, authorizationCode: string): AuthorizationCodeRecord {

@@ -247,7 +247,7 @@ async function authorize(client, scopes, { wrongApprovalCode = false, wrongVerif
   assert(provider.getPendingAuthorization(requestId), 'cross-site landing must not approve');
   const confirmUrl = new URL('/admin/approve', approvalUrl);
   const current = (await provider.bindingStatus()).activeBinding;
-  const approvalFields = { request_id: requestId, expectedBindingId: current?.id ?? '', csrf: admin.csrf };
+  const approvalFields = { mode: current ? 'replace' : 'add', request_id: requestId, expectedBindingId: current?.id ?? '', csrf: admin.csrf };
   if (wrongApprovalCode) {
     const badApproval = await fetch(confirmUrl, {
       method: 'POST',

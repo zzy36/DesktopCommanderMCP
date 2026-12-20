@@ -122,6 +122,9 @@ export class FleetGateway {
     private readonly activeByHost = new Map<string, GatewaySession>();
     private readonly lastByHost = new Map<string, GatewaySession>();
     private readonly pendingCalls = new Map<string, PendingCall>();
+    // Keep grant provenance off the device wire, audit records and MCP responses.
+    // Pending records can outlive their history slot. The weak key follows them.
+    private readonly callBindings = new WeakMap<FleetGatewayCallRecord, string>();
     private readonly callRecords = new Map<string, FleetGatewayCallRecord>();
     private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     private stopped = false;
@@ -218,6 +221,7 @@ export class FleetGateway {
         args: Record<string, unknown> = {},
         timeoutMs = this.callTimeoutMs,
         suppliedCallId?: string,
+        bindingId?: string,
     ): Promise<unknown> {
         if (this.stopped) throw new FleetGatewayError('GATEWAY_STOPPED', 'gateway is stopped');
         if (this.pendingCalls.size >= this.maxPendingCalls) throw new FleetGatewayError('GATEWAY_BUSY', 'gateway has too many pending calls');
@@ -236,7 +240,7 @@ export class FleetGateway {
             status: 'pending', createdAtMs, completedAtMs: null, code: null, error: null,
         };
         this.counters.calls++;
-        this.setCallRecord(record);
+        this.setCallRecord(record, bindingId);
         const response = new Promise<unknown>((resolve, reject) => {
             const timer = setTimeout(() => {
                 const pending = this.pendingCalls.get(callId);
@@ -263,9 +267,9 @@ export class FleetGateway {
         }) : response;
     }
 
-    beginDeviceCall(hostname: string, tool: string, args: Record<string, unknown>, timeoutMs = this.callTimeoutMs) {
+    beginDeviceCall(hostname: string, tool: string, args: Record<string, unknown>, timeoutMs = this.callTimeoutMs, bindingId?: string) {
         const callId = randomUUID();
-        return { callId, result: this.dispatchDevice(hostname, tool, args, timeoutMs, callId) };
+        return { callId, result: this.dispatchDevice(hostname, tool, args, timeoutMs, callId, bindingId) };
     }
 
     machineDeviceStatus(hostnameInput: string): FleetGatewayDeviceStatus {
@@ -304,14 +308,17 @@ export class FleetGateway {
         return true;
     }
 
-    getCallRecord(callId: string): FleetGatewayCallRecord | null {
+    getCallRecord(callId: string, bindingId?: string): FleetGatewayCallRecord | null {
         const record = this.callRecords.get(callId) ?? this.pendingCalls.get(callId)?.record;
-        return record ? { ...record } : null;
+        if (!record || (bindingId !== undefined && this.callBindings.get(record) !== bindingId)) return null;
+        return { ...record };
     }
 
-    listCallRecords(limit = 20): FleetGatewayCallRecord[] {
+    listCallRecords(limit = 20, bindingId?: string): FleetGatewayCallRecord[] {
         const bounded = Math.max(1, Math.min(limit, this.callRecordLimit));
-        return [...this.callRecords.values()].slice(-bounded).reverse().map((record) => ({ ...record }));
+        const records = [...this.callRecords.values()];
+        const selected = bindingId === undefined ? records : records.filter(record => this.callBindings.get(record) === bindingId);
+        return selected.slice(-bounded).reverse().map(record => ({ ...record }));
     }
 
     deviceStatus(_projectId: string, hostname: string): FleetGatewayDeviceStatus { return this.machineDeviceStatus(hostname); }
@@ -609,7 +616,8 @@ export class FleetGateway {
         }
     }
 
-    private setCallRecord(record: FleetGatewayCallRecord): void {
+    private setCallRecord(record: FleetGatewayCallRecord, bindingId?: string): void {
+        if (bindingId !== undefined) this.callBindings.set(record, bindingId);
         this.callRecords.set(record.callId, record);
         while (this.callRecords.size > this.callRecordLimit) {
             const oldest = this.callRecords.keys().next().value as string | undefined;
@@ -637,7 +645,7 @@ export class FleetGateway {
             code,
             error,
             ...(result === undefined ? {} : { result }),
-        });
+        }, this.callBindings.get(current));
     }
 
     private auditCall(

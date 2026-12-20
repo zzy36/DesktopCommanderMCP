@@ -110,11 +110,11 @@ const tools: Record<string, [string, string]> = {
   ],
   "get_tool_result": [
     "读取远程调用结果",
-    "按 call_id 读取 Owner 范围内的调用状态或结果。不要重复提交结果不明确的写操作。"
+    "按 call_id 读取本连接的调用状态或结果。不要重复提交结果不明确的写操作。"
   ],
   "list_remote_tool_calls": [
     "查看最近远程调用",
-    "读取 Owner 范围内最近调用，可按准确设备过滤。"
+    "读取本连接最近的远程调用，可按准确设备过滤。"
   ],
   "get_recent_tool_calls": [
     "查看本机调用历史",
@@ -171,7 +171,9 @@ export function localizeLcmError(error: unknown): string {
     'untrusted management Origin': '管理请求来源不受信任，请使用配置的本地管理地址。',
     'authorization request expired or invalid': '授权请求已过期或无效，请从原连接页面重新发起。',
     'verification code does not match authorization request': '验证码与当前授权请求不一致，请核对原页面短码。',
-    'binding changed; review and explicitly approve replacement': '当前绑定已变化，请重新核对并明确批准替换。',
+    'binding changed; review and explicitly approve replacement': '当前主连接已变化，请刷新并重新核对。允许新增连接时请保留原连接。',
+    'binding changed; review before revoking': '连接已变化，请刷新并重新核对要撤销的连接。',
+    'connection limit reached': '已达到连接数量上限，请先检查现有连接。',
     'request body too large': '请求内容过大。',
     'JSON object required': '请求内容必须是 JSON 对象。',
   };

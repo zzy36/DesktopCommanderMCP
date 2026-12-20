@@ -87,7 +87,11 @@ async function handleRequest(
     if (!protocol && req.method !== 'GET' && req.method !== 'HEAD' && url.pathname !== `${basePath}/approve`) security.requireMutation(req);
     if (req.method === 'GET' && url.pathname === `${basePath}/api/session`) return sendJson(res, 200, { csrf: security.requireSession(req).csrf });
     if (req.method === 'POST' && url.pathname === `${basePath}/logout`) { security.logout(req, res); return sendJson(res, 200, { ok: true }); }
-    if (req.method === 'GET' && url.pathname === `${basePath}/api/binding`) return sendJson(res, 200, options.oauthProvider ? await options.oauthProvider.bindingStatus() : { disabled: true });
+    if (req.method === 'GET' && url.pathname === `${basePath}/api/binding`) {
+        if (!options.oauthProvider) return sendJson(res, 200, { disabled: true });
+        const status = await options.oauthProvider.bindingStatus();
+        return sendJson(res, 200, { ...status, profiles: connectionProfiles(status.resourceUrl) });
+    }
     if (req.method === 'POST' && url.pathname === `${basePath}/api/binding/revoke`) {
         if (!options.oauthProvider) return sendJson(res, 404, { error: 'OAuth disabled' });
         const body = await readJsonBody(req);
@@ -99,14 +103,36 @@ async function handleRequest(
         if (req.method === 'GET') {
             const pending = options.oauthProvider.getPendingAuthorization(url.searchParams.get('request_id') ?? '');
             if (!pending) return sendHtml(res, 404, '<h1>授权请求已过期</h1>');
-            const { activeBinding } = await options.oauthProvider.bindingStatus();
+            const { activeBinding, connections } = await options.oauthProvider.bindingStatus();
+            const primary = connections.find(item => item.primary);
             const fields = { csrf: security.requireSession(req).csrf, request_id: pending.requestId, expectedBindingId: activeBinding?.id ?? '' };
-            return sendHtml(res, 200, `<h1>Local Control MCP</h1><h2>${activeBinding ? '替换当前 GPT 绑定' : '连接 GPT'}</h2><p>客户端：${escapeHtml(pending.clientName)}</p><p>权限：${escapeHtml(pending.scopes.join(', '))}</p><p>请对照 GPT 页面短码：<strong>${escapeHtml(pending.userCode)}</strong></p><p>${activeBinding ? '允许后，当前绑定及其所有令牌立即撤销。已登记设备保留。' : '允许此客户端访问 LCM 已授权设备。'}</p><form method="post" action="${basePath}/approve">${Object.entries(fields).map(([k,v]) => `<input type="hidden" name="${k}" value="${escapeHtml(v)}">`).join('')}<label>输入 GPT 页面短码 <input name="user_code" required autocomplete="off"></label><button>${activeBinding ? '撤销旧绑定并允许替换' : '允许连接'}</button></form>`);
+            const choices = activeBinding
+                ? `<p><label><input type="radio" name="mode" value="add" checked>新增连接，保留现有连接</label></p>
+                   <p><label><input type="radio" name="mode" value="replace">替换主连接 <bdi>${escapeHtml(primary?.clientName || "MCP client")}</bdi>（尾号 ${escapeHtml(activeBinding.id.slice(-6))}），立即撤销它的所有令牌</label></p>`
+                : '<input type="hidden" name="mode" value="add">';
+            return sendHtml(res, 200, `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+                <meta name="viewport" content="width=device-width,initial-scale=1"><title>批准 MCP 连接</title>
+                <style>body{font:16px/1.6 system-ui;max-width:38rem;margin:4rem auto;padding:0 1rem;overflow-wrap:anywhere}
+                input,button{font:inherit;padding:.45rem}button{margin-top:1rem}</style>
+                <h1>Local Control MCP</h1><h2>批准客户端连接</h2>
+                <p>客户端自报名称：<bdi>${escapeHtml(pending.clientName)}</bdi></p>
+                <p>回调来源：<bdi>${escapeHtml(new URL(pending.redirectUri).origin)}</bdi></p>
+                <p>权限：${escapeHtml(pending.scopes.join(', '))}</p>
+                <p>请核对客户端、回调来源和短码 <strong>${escapeHtml(pending.userCode)}</strong>。仅批准你发起的请求。客户端将共享此所有者的全部登记设备。</p>
+                <form method="post" action="${basePath}/approve">${Object.entries(fields).map(([k,v]) => `<input type="hidden" name="${k}" value="${escapeHtml(v)}">`).join('')}
+                ${choices}<label>输入授权页短码 <input name="user_code" required autocomplete="off"></label><br>
+                <button>确认所选操作</button></form></html>`);
         }
         if (req.method === 'POST') {
             const form = await readFormBody(req);
             security.requireMutation(req, form.csrf);
-            const redirect = await options.oauthProvider.completeLocalApproval(form.request_id ?? '', form.user_code ?? '', form.expectedBindingId || null);
+            // Never interpret an old form or an unrecognized choice as permission to replace.
+            const mode = form.mode ?? (form.expectedBindingId ? undefined : 'add');
+            if (mode !== 'add' && mode !== 'replace') return sendHtml(res, 400, '<h1>请刷新授权页并选择连接方式</h1>');
+            if (mode === 'replace' && !form.expectedBindingId) return sendHtml(res, 400, '<h1>请先核对主连接</h1>');
+            const redirect = await options.oauthProvider.completeLocalApproval(
+                form.request_id ?? '', form.user_code ?? '', form.expectedBindingId || null, mode,
+            );
             res.statusCode = 303; res.setHeader('cache-control', 'no-store'); res.setHeader('location', redirect.href); res.end(); return;
         }
     }
@@ -449,6 +475,24 @@ function sendHtml(res: ServerResponse, status: number, body: string): void {
     res.end(body);
 }
 
+// Profiles contain only the canonical MCP resource. No user-supplied host,
+// client secret, registration id, bearer, or LAN management URL is exported.
+function connectionProfiles(resource: string) {
+    const url = new URL(resource);
+    if (url.username || url.password || url.search || url.hash || url.protocol !== 'https:' || url.pathname !== '/mcp') return [];
+    const name = 'local_control_mcp';
+    const http = { type: 'http', url: url.href };
+    const json = (value: unknown) => JSON.stringify(value, null, 2);
+    return [
+        { label: 'ChatGPT / Claude / 通用远程 MCP', snippet: url.href },
+        { label: 'Codex · config.toml', snippet: `[mcp_servers.${name}]\nurl = ${JSON.stringify(url.href)}` },
+        { label: 'Claude Code · .mcp.json', snippet: json({ mcpServers: { [name]: http } }) },
+        { label: 'VS Code · mcp.json', snippet: json({ servers: { [name]: http } }) },
+        { label: 'Gemini CLI · settings.json', snippet: json({ mcpServers: { [name]: { httpUrl: url.href } } }) },
+        { label: 'Cursor / Grok Build · mcp.json', snippet: json({ mcpServers: { [name]: { url: url.href } } }) },
+    ];
+}
+
 function renderAdminHtml(basePath: string, csrf: string,kitAvailable=false): string {
     const api = JSON.stringify(basePath);
     return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -459,7 +503,11 @@ function renderAdminHtml(basePath: string, csrf: string,kitAvailable=false): str
 <header class="page-head"><div><div class="eyebrow">LOCAL CONTROL MCP</div><h1>设备控制中心</h1><p class="sub">Owner 设备状态与本机交互控制。日常操作集中在设备卡片，危险操作单独隔离。</p></div><div class="head-badges"><span class="tag">LAN Admin</span><span class="tag">Exact-host</span><span class="tag">Device-first</span></div></header>
 <div class="summary-grid"><div class="summary"><div class="summary-label">网关</div><div class="summary-value ok" id="gateway">检查中…</div></div><div class="summary"><div class="summary-label">在线设备</div><div class="summary-value" id="online">—</div></div><div class="summary"><div class="summary-label">进行中调用</div><div class="summary-value" id="inflight">—</div></div><div class="summary"><div class="summary-label">最后刷新</div><div class="summary-value small" id="updated">—</div></div></div>
 <section class="section"><div class="section-head"><div><h2>设备控制</h2><p class="section-copy">每台设备独立控制登录用户窗口。切换只重启 User Bridge，SYSTEM Agent 保持在线。</p></div><div class="section-meta" id="deviceCount">加载中</div></div><div id="devices" class="device-grid"></div></section>
-<div class="two-col"><section class="panel"><h2>连接与发布</h2><p class="panel-copy">查看公网 MCP 可达性与当前 Gateway 版本。</p><div class="kv"><div class="k">公网 MCP</div><div id="edgeHealth">检查中</div><div class="k">Gateway</div><div id="release">加载中</div></div></section><section class="panel"><h2>所有者 / GPT 绑定</h2><p class="panel-copy">更换 GPT 时从新 GPT 发起连接，再在本机批准。设备身份不会改变。</p><div id="binding">加载中</div><div class="danger-row"><button class="btn-danger" id="revokeBinding">撤销 GPT 绑定</button></div></section></div>
+<div class="two-col"><section class="panel"><h2>连接与发布</h2><p class="panel-copy">查看公网 MCP 可达性与当前 Gateway 版本。</p><div class="kv"><div class="k">公网 MCP</div><div id="edgeHealth">检查中</div><div class="k">Gateway</div><div id="release">加载中</div></div></section><section class="panel"><h2>客户端接入</h2><p class="panel-copy">使用同一 MCP 地址，每个客户端单独授权。已配对设备无需重装。现有 ChatGPT 请沿用原应用。</p>
+<div id="profiles"></div></section></div>
+<section class="panel section"><div class="section-head"><h2>已授权连接</h2><button id="refreshBindings">刷新连接</button></div>
+<p class="panel-copy">同一所有者的连接共享设备。此处显示授权状态，设备在线状态见上方。撤销只影响选中的连接。</p>
+<div id="binding" class="device-grid">加载中</div></section>
 <div class="two-col"><section class="panel"><h2>添加设备</h2><p class="panel-copy">推荐下载新设备安装包，运行包内 <code>Start-LCMRemote.cmd</code>；或使用同目录 <code>Start-LCMRemote.ps1</code>。下方保留手工配对流程。</p><div class="row"><input id="pairHost" placeholder="设备名"><button id="createPair">创建 10 分钟配对码</button></div><pre id="pairOutput">尚未创建配对码。</pre><div class="table-wrap"><table><thead><tr><th>设备</th><th>状态</th><th>指纹</th><th>过期时间</th><th>操作</th></tr></thead><tbody id="pairings"></tbody></table></div></section><section class="panel"><h2>新设备引导</h2><p class="panel-copy">仅安装内部 Agent 与登录用户执行器，不注册 Native LCM 插件。Owner 登记只建立身份与可达性。</p>${kitAvailable?'<a class="btn-secondary" href="'+escapeHtml(basePath)+'/api/bootstrap/kit">下载 Windows 安装包</a>':''}<button class="btn-secondary" id="guide">加载引导说明</button><pre id="boot">尚未加载。</pre></section></div>
 <section class="panel maintenance"><div class="section-head"><div><h2>最近调用</h2><p class="section-copy">用于排障和审计，不占用主控制区。</p></div></div><div class="table-wrap"><table><thead><tr><th>调用 ID</th><th>设备</th><th>工具</th><th>状态</th><th>代码</th></tr></thead><tbody id="calls"></tbody></table></div></section>
 </div><div id="notice" class="notice" hidden></div><script>
@@ -474,7 +522,38 @@ let rdcState={};let lastRdcRefresh=0;async function refreshRdc(){try{const d=awa
 async function refresh(){try{const d=await json(base+'/api/status');document.getElementById('gateway').textContent=d.ok?'在线':'异常';document.getElementById('gateway').className='summary-value '+(d.ok?'ok':'bad');document.getElementById('online').textContent=d.devices.filter(x=>x.online).length+'/'+d.devices.length;document.getElementById('inflight').textContent=d.usage.in_flight;document.getElementById('updated').textContent=new Date(d.generatedAt).toLocaleTimeString();document.getElementById('deviceCount').textContent=d.devices.length+' 台已登记';document.getElementById('devices').innerHTML=d.devices.map(deviceCard).join('')||'<div class="section-copy">暂无已登记设备。</div>';bindDeviceActions();if(Date.now()-lastRdcRefresh>15000)void refreshRdc();document.getElementById('calls').innerHTML=d.recentCalls.map(x=>'<tr><td class="mono">'+esc(x.callId)+'</td><td>'+esc(x.hostname)+'</td><td>'+esc(x.toolName)+'</td><td>'+esc(stateLabel(x.status))+'</td><td>'+esc(x.code??'—')+'</td></tr>').join('')||'<tr><td colspan="5" class="section-copy">暂无调用记录。</td></tr>';document.getElementById('release').textContent=esc(d.release);await refreshPairings()}catch(e){document.getElementById('gateway').textContent='不可用';document.getElementById('gateway').className='summary-value bad';notify(e.message,'bad')}}
 async function refreshPairings(){try{const d=await json(base+'/api/pairings');document.getElementById('pairings').innerHTML=d.pairings.map(x=>'<tr><td>'+esc(x.hostname)+'</td><td>'+esc(stateLabel(x.status))+'</td><td class="mono">'+esc(x.fingerprint??'—')+'</td><td>'+esc(new Date(x.expiresAtMs).toLocaleTimeString())+'</td><td>'+(x.status==='claimed'?'<button data-approve="'+esc(x.id)+'">批准</button>':'—')+'</td></tr>').join('')||'<tr><td colspan="5" class="section-copy">暂无配对请求。</td></tr>';document.querySelectorAll('[data-approve]').forEach(b=>b.onclick=async()=>{await json(base+'/api/pairings/'+encodeURIComponent(b.dataset.approve)+'/approve',{method:'POST'});notify('设备已批准');await refresh()})}catch{}}
 document.getElementById('createPair').onclick=async()=>{try{const h=document.getElementById('pairHost').value.trim();const d=await json(base+'/api/pairings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({hostname:h})});document.getElementById('pairOutput').textContent='配对码（仅显示一次）：'+d.code+'\\n设备：'+d.hostname+'\\n过期时间：'+new Date(d.expiresAtMs).toLocaleString()+'\\n\\n兼容旧流程：在一次性 PowerShell 7 引导中使用此配对码，随后本页会显示设备指纹供批准。';await refreshPairings()}catch(e){document.getElementById('pairOutput').textContent='错误：'+e.message}};
-document.getElementById('revokeBinding').onclick=async()=>{const b=await json(base+'/api/binding');if(b.activeBinding&&confirm('撤销当前 GPT 绑定及所有令牌？')){try{await json(base+'/api/binding/revoke',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({expectedBindingId:b.activeBinding.id})});notify('GPT 绑定已撤销');await binding()}catch(e){notify(e.message,'bad')}}};async function binding(){const d=await json(base+'/api/binding');document.getElementById('binding').innerHTML=d.disabled?'<span class="bad">GPT 连接功能未启用</span>':('<div class="kv"><div class="k">所有者</div><div>已配置</div><div class="k">GPT 绑定</div><div>'+(d.activeBinding?'<span class="ok">已连接</span>':'尚未连接')+'</div>'+(d.activeBinding?'<div class="k">绑定标识</div><div class="mono">'+esc(d.activeBinding.id)+'</div>':'')+'</div>')};binding();json(base+'/api/edge-health').then(d=>{document.getElementById('edgeHealth').innerHTML=d.available?'<span class="ok">正常</span>':'<span class="bad">检查失败</span>'}).catch(()=>{document.getElementById('edgeHealth').innerHTML='<span class="bad">检查失败</span>'});
+async function binding(){
+ const list=document.getElementById('binding'), profiles=document.getElementById('profiles');
+ try{
+  const d=await json(base+'/api/binding');
+  if(d.disabled){list.textContent='OAuth 未启用';profiles.replaceChildren();return}
+  if(!Array.isArray(d.profiles)||!d.profiles.length)profiles.textContent='没有可导出的 HTTPS MCP 地址';
+  else profiles.innerHTML=d.profiles.map(p=>'<details><summary>'+esc(p.label)+'</summary><pre>'+esc(p.snippet)+'</pre></details>').join('')+
+    '<p class="panel-copy">使用 Streamable HTTP 和 OAuth。在原有配置中合并片段，保留已有服务器。需客户端支持动态注册及资源参数。</p>';
+  list.replaceChildren();
+  if(!d.connections.length)list.textContent='尚未授权任何客户端';
+  for(const item of d.connections){
+   const card=document.createElement('article');
+   card.className='panel mono';
+   const label=item.clientName+' · '+new Date(item.createdAt).toLocaleString()+' · '+item.id.slice(-6);
+   card.innerHTML='<strong><bdi>'+esc(item.clientName)+'</bdi></strong> <span class="tag">'+(item.primary?'主连接':'附加连接')+'</span>'+
+    '<p>'+esc(item.redirectOrigin||'旧版未记录回调来源')+'</p><p>'+esc(item.scopes.join(', '))+'</p>'+
+    '<p class="panel-copy">'+esc(new Date(item.createdAt).toLocaleString())+' · '+esc(item.id.slice(-6))+'</p>'+
+    '<p>'+(item.hasValidGrant?'授权有效':'尚未换取令牌或令牌已失效')+'</p><button class="btn-danger">撤销此连接</button>';
+   const btn=card.querySelector('button');
+   btn.onclick=async()=>{
+    if(!confirm('确认只撤销以下连接及其令牌？ '+label))return;
+    btn.disabled=true;
+    try{await json(base+'/api/binding/revoke',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({expectedBindingId:item.id})});notify('已撤销此连接');await binding()}
+    catch(e){notify(e.message,'bad');btn.disabled=false}
+   };
+   list.appendChild(card);
+  }
+ }catch(e){list.textContent='连接状态未知，请刷新。';profiles.replaceChildren()}
+}
+document.getElementById('refreshBindings').onclick=binding;
+binding();
+json(base+'/api/edge-health').then(d=>{document.getElementById('edgeHealth').innerHTML=d.available?'<span class="ok">正常</span>':'<span class="bad">检查失败</span>'}).catch(()=>{document.getElementById('edgeHealth').innerHTML='<span class="bad">检查失败</span>'});
 document.getElementById('guide').onclick=async()=>{const d=await json(base+'/api/bootstrap');document.getElementById('boot').textContent=d.flow.map((x,i)=>(i+1)+'. '+x).join('\\n')+'\\n\\n'+Object.values(d.commands).join('\\n')+'\\n\\n'+d.note};refresh();setInterval(refresh,5000);
 </script></body></html>`;
 }
