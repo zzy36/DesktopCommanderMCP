@@ -5,6 +5,7 @@ import type { Response } from 'express';
 import {
     InvalidClientMetadataError,
     InvalidGrantError,
+    InvalidTokenError,
     InvalidRequestError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type {
@@ -519,8 +520,8 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
         const stored = await this.repo.getAccessToken(hashToken(token));
         const now = Math.floor(Date.now() / 1000);
-        if (!stored || stored.expiresAt <= now) throw new InvalidGrantError('invalid or expired access token');
-        if (stored.resource !== this.resourceUrl.href) throw new InvalidGrantError('access token has wrong resource');
+        if (!stored || stored.expiresAt <= now) throw new InvalidTokenError('invalid or expired access token');
+        if (stored.resource !== this.resourceUrl.href) throw new InvalidTokenError('access token has wrong resource');
         return {
             token,
             clientId: stored.clientId,

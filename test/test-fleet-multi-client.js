@@ -281,6 +281,21 @@ try {
     assert.equal(await revoke(snapshot.connections[1].id), 200);
     await assert.rejects(provider.verifyAccessToken(refreshed.access_token));
     await assert.rejects(provider.exchangeRefreshToken(b, refreshed.refresh_token));
+    // Bearer resource failures use invalid_token. The token endpoint still uses invalid_grant.
+    const rejected = await fetch(origin + '/mcp', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + refreshed.access_token,
+            accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+    assert.equal(rejected.status, 401);
+    assert.match(rejected.headers.get('www-authenticate'), /error="invalid_token"/);
+    assert.match(rejected.headers.get('www-authenticate'), /resource_metadata=/);
+    assert.equal((await rejected.json()).error, 'invalid_token');
+    const rejectedRefresh = await tokenRequest({ grant_type: 'refresh_token',
+        client_id: b.client_id, refresh_token: refreshed.refresh_token });
+    assert.equal(rejectedRefresh.status, 400);
+    assert.equal((await rejectedRefresh.json()).error, 'invalid_grant');
     await provider.verifyAccessToken(third.access_token);
     assert.equal(await revoke((await status()).activeBinding.id), 200);
     assert.equal((await status()).activeBinding, null);
